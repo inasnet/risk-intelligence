@@ -1,11 +1,16 @@
 
 from pathlib import Path
+import os
+from ai_assistant import suggest_scores
 import streamlit as st
 import pandas as pd
 import numpy as np
 import plotly.express as px
+from scipy.stats import spearmanr
 from mcdm_methods import (
-    ahp, bwm, entropy, critic, ranking_table
+    ahp, bwm, entropy, critic, ranking_table, RANKING_METHODS,
+    triangular_from_scores, intuitionistic_from_scores, validate_fuzzy,
+    vikor_compromise
 )
 
 
@@ -76,6 +81,12 @@ if "matrix" not in st.session_state:
 if "weights" not in st.session_state:
     st.session_state.weights = {}
 
+if "editor_version" not in st.session_state:
+    st.session_state.editor_version = 0
+
+if "fuzzy_data" not in st.session_state:
+    st.session_state.fuzzy_data = {}
+
 if "page" not in st.session_state:
     st.session_state.page = "Overview"
 
@@ -98,8 +109,8 @@ def get_matrix():
     if not np.isfinite(x).all():
         raise ValueError("All scores must be finite numbers.")
 
-    if (x < 1).any() or (x > 10).any():
-        raise ValueError("Scores must be between 1 and 10.")
+    if (x < 1).any() or (x > 9).any():
+        raise ValueError("Scores must be between 1 and 9.")
 
     return x
 
@@ -125,6 +136,118 @@ def save_weights(method, values, data_dependent=False):
             if data_dependent else None
         )
     }
+
+
+def update_assessment(frame):
+    if not frame.equals(current_matrix()):
+        st.session_state.weights = {}
+        st.session_state.fuzzy_data = {}
+        st.session_state.editor_version += 1
+    st.session_state.matrix = frame.copy()
+
+
+def fuzzy_options(method):
+    if method not in ("Fuzzy TOPSIS", "Intuitionistic Fuzzy TOPSIS"):
+        return {}
+    saved = st.session_state.fuzzy_data.get(method)
+    if saved is None or not saved["matrix"].equals(current_matrix()):
+        raise ValueError("Save the fuzzy evaluations in Risk Assessment first.")
+    name = "fuzzy" if method == "Fuzzy TOPSIS" else "intuitionistic"
+    return {name: saved["values"]}
+
+
+def fuzzy_assessment():
+    st.subheader("Fuzzy evaluations")
+    st.caption("One expert. All four criteria express intervention priority: higher means more urgent. "
+               "Initial values below are assumptions derived from your scores; review them before saving.")
+    try:
+        x = get_matrix()
+    except ValueError:
+        st.info("Save the complete numeric assessment before entering fuzzy evaluations.")
+        return
+    for method, labels, initial in [
+        ("Fuzzy TOPSIS", ["Lower", "Likely", "Upper"], triangular_from_scores(x)),
+        ("Intuitionistic Fuzzy TOPSIS", ["Mu", "Nu"], intuitionistic_from_scores(x))
+    ]:
+        is_if = method == "Intuitionistic Fuzzy TOPSIS"
+        with st.expander(method):
+            if is_if:
+                st.caption("Mu: membership in high priority; Nu: non-membership. "
+                           "Hesitation = 1 - Mu - Nu. Use Mu + Nu <= 1. "
+                           "Starting values use 10% hesitation and the score's position on 1-9. "
+                           "Existing criterion weights are represented as (w, 1-w).")
+            else:
+                st.caption("Triplet: lower, most likely, upper, on 1-9. "
+                           "Starting values are score +/- 1, clipped to 1-9. "
+                           "Existing criterion weights are represented as (w, w, w).")
+            saved = st.session_state.fuzzy_data.get(method)
+            if saved is not None and saved["matrix"].equals(current_matrix()):
+                initial = saved["values"]
+            frame = pd.DataFrame(initial.reshape(-1, len(labels)), columns=labels)
+            frame.insert(0, "Criterion", CRITERIA * len(RISKS))
+            frame.insert(0, "Risk", np.repeat(RISKS, len(CRITERIA)))
+            version = st.session_state.editor_version
+            with st.form(f"fuzzy_form_{method}_{version}"):
+                edited_fuzzy = st.data_editor(
+                    frame, disabled=["Risk", "Criterion"], hide_index=True,
+                    use_container_width=True, num_rows="fixed",
+                    key=f"fuzzy_editor_{method}_{version}",
+                    column_config={label: st.column_config.NumberColumn(
+                        label, min_value=0.0 if is_if else 1.0,
+                        max_value=1.0 if is_if else 9.0,
+                        step=0.01 if is_if else 0.1) for label in labels})
+                submitted = st.form_submit_button("Save " + method)
+            if submitted:
+                try:
+                    values = edited_fuzzy[labels].to_numpy(dtype=float).reshape(initial.shape)
+                    validate_fuzzy(values, x.shape, intuitionistic=is_if)
+                    st.session_state.fuzzy_data[method] = {
+                        "values": values.copy(), "matrix": current_matrix().copy()}
+                    st.success("Fuzzy evaluations saved.")
+                except (ValueError, TypeError) as error:
+                    st.error(str(error))
+
+
+def ai_assessment():
+    with st.expander("AI assistant | Propose assessment scores"):
+        st.caption("Describe one risk. The description is sent to OpenAI only when you click Propose. "
+                   "Review and correct the suggested scores before applying them.")
+        key = st.text_input("OpenAI API key", type="password", key="ai_api_key",
+                            help="Or configure OPENAI_API_KEY in the environment. The key is not written to a file.")
+        model = st.text_input("AI model", value=os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
+        risk = st.selectbox("Risk to assess", RISKS, key="ai_risk")
+        description = st.text_area("Risk description", key="ai_description")
+        if st.button("Propose scores with AI"):
+            st.session_state.pop("ai_proposal", None)
+            try:
+                with st.spinner("Analyzing the description..."):
+                    proposal = suggest_scores(description, risk, CRITERIA,
+                                              key or os.getenv("OPENAI_API_KEY", ""), model)
+                proposal.update(risk=risk, description=description)
+                st.session_state.ai_proposal = proposal
+                st.session_state.ai_version = st.session_state.get("ai_version", 0) + 1
+            except ValueError as error:
+                st.error(str(error))
+        proposal = st.session_state.get("ai_proposal")
+        if proposal and proposal["risk"] == risk and proposal["description"] == description:
+            frame = pd.DataFrame({"Criterion": CRITERIA,
+                                  "Score": [proposal["scores"][c] for c in CRITERIA],
+                                  "Explanation": [proposal["explanations"][c] for c in CRITERIA]})
+            reviewed = st.data_editor(
+                frame, hide_index=True, disabled=["Criterion", "Explanation"],
+                key=f"ai_review_{st.session_state.ai_version}",
+                column_config={"Score": st.column_config.NumberColumn(
+                    "Score", min_value=1, max_value=9, step=1)}, use_container_width=True)
+            if st.button("Validate and apply these scores"):
+                values = reviewed["Score"].to_numpy(dtype=float)
+                if not np.isfinite(values).all() or (values < 1).any() or (values > 9).any():
+                    st.error("Use four scores between 1 and 9.")
+                else:
+                    frame = current_matrix().copy()
+                    frame.loc[risk] = values
+                    update_assessment(frame)
+                    st.session_state.pop("ai_proposal", None)
+                    st.rerun()
 
 
 def header(title, subtitle):
@@ -220,25 +343,6 @@ if page == "Overview":
         "Financial risk assessment and prioritization"
     )
 
-    st.markdown(
-        '<section class="app-purpose" aria-labelledby="app-purpose-title">'
-        '<div class="purpose-label">ABOUT THIS APPLICATION</div>'
-        '<h2 id="app-purpose-title">Understand your risks. Prioritize your actions.</h2>'
-        '<p>Risk Intelligence is a multi-criteria decision support application '
-        'for evaluating and prioritizing financial risks. It helps you assess '
-        'credit, market, liquidity, operational and cybersecurity risks using '
-        'probability, financial impact, detection difficulty and recovery time.</p>'
-        '<p><strong>Our objective:</strong> Help you identify which risks need '
-        'attention first by combining your scores with criteria weights, '
-        'comparing ranking methods and exploring how changes in weights '
-        'affect your priorities.</p>'
-        '<div class="purpose-outcomes">'
-        '<span>Evaluate risks</span><span>Compare priorities</span>'
-        '<span>Explore sensitivity</span></div>'
-        '</section>',
-        unsafe_allow_html=True
-    )
-
     df = current_matrix()
     completed = int(df.notna().sum().sum())
 
@@ -246,7 +350,7 @@ if page == "Overview":
 
     c1.metric("Total risks", "05")
     c2.metric("Criteria", "04")
-    c3.metric("MCDM methods", "08")
+    c3.metric("MCDM methods", "12")
     c4.metric("Completion", f"{completed * 5}%")
 
     ready = completed == df.size
@@ -343,9 +447,11 @@ elif page == "Risk Assessment":
         "A higher value indicates greater risk priority."
     )
 
+    ai_assessment()
+
     edited = st.data_editor(
         current_matrix(),
-        key="risk_editor",
+        key=f"risk_editor_{st.session_state.editor_version}",
         use_container_width=True,
         num_rows="fixed",
         column_config={
@@ -370,14 +476,17 @@ elif page == "Risk Assessment":
             if (x < 1).any() or (x > 9).any():
                 raise ValueError("Use scores between 1 and 9.")
 
-            if not edited.equals(st.session_state.matrix):
-                st.session_state.weights = {}
-
-            st.session_state.matrix = edited.copy()
-            st.success("Assessment saved successfully.")
+            update_assessment(edited)
+            st.session_state.assessment_saved = True
+            st.rerun()
 
         except (ValueError, TypeError) as error:
             st.error(str(error))
+
+    if st.session_state.pop("assessment_saved", False):
+        st.success("Assessment saved successfully.")
+
+    fuzzy_assessment()
 
     st.download_button(
         "Export assessment",
@@ -579,12 +688,12 @@ elif page == "Criteria Weighting":
             weight_df,
             x="Criterion",
             y="Weight",
-            color_discrete_sequence=["#6D28D9"]
+            color_discrete_sequence=["#168B77"]
         )
 
         st.plotly_chart(fig, use_container_width=True)
 
-###3RISK RANKING 
+###RISK RANKING
 
 elif page == "Risk Ranking":
 
@@ -609,7 +718,7 @@ elif page == "Risk Ranking":
 
         method = st.selectbox(
             "Ranking method",
-            ["WSM", "WPM", "WASPAS", "TOPSIS"]
+            RANKING_METHODS
         )
 
         lam = 0.5
@@ -617,9 +726,23 @@ elif page == "Risk Ranking":
         if method == "WASPAS":
             lam = st.slider("WASPAS λ", 0.0, 1.0, 0.5)
 
+        if method == "VIKOR":
+            lam = st.slider("VIKOR v (group utility / individual regret)", 0.0, 1.0, 0.5)
+            st.caption("Lower Q means higher priority. S: global gap; R: worst weighted gap.")
+        elif method == "MAUT":
+            st.caption("Utility = (score - 1) / 8; total = sum(weight x utility). Higher is more urgent.")
+
         result = ranking_table(
-            x, weights, method, RISKS, lam
+            x, weights, method, RISKS, lam, **fuzzy_options(method)
         )
+        if method == "VIKOR":
+            # Recover the input order so compromise checks use matching risks.
+            by_risk = result.set_index("Risk").loc[RISKS]
+            _, advantage, stable = vikor_compromise(
+                by_risk["Score"].to_numpy(), by_risk["S"].to_numpy(), by_risk["R"].to_numpy())
+            chosen = result.loc[result["Compromise"], "Risk"].tolist()
+            st.info("Compromise: " + ", ".join(chosen))
+            st.caption(f"Acceptable advantage: {advantage}. Stability in S and R: {stable}.")
 
         st.markdown(
             '<div class="section-title">Priority ranking</div>',
@@ -637,7 +760,7 @@ elif page == "Risk Ranking":
             x="Score",
             y="Risk",
             orientation="h",
-            color_discrete_sequence=["#6D28D9"],
+            color_discrete_sequence=["#168B77"],
             text="Rank"
         )
 
@@ -691,13 +814,17 @@ elif page == "Comparison & Sensitivity":
 
         weights = get_weights(weighting)
 
-        methods = ["WSM", "WPM", "WASPAS", "TOPSIS"]
+        methods = [m for m in RANKING_METHODS
+                   if "Fuzzy" not in m or m in st.session_state.fuzzy_data]
+        if len(methods) < len(RANKING_METHODS):
+            st.info("Save fuzzy evaluations in Risk Assessment to include both fuzzy methods here.")
+        st.caption("Default WASPAS lambda and VIKOR v: 0.5. All methods use the same criterion weights.")
 
         ranks = {}
 
         for method in methods:
             table = ranking_table(
-                x, weights, method, RISKS
+                x, weights, method, RISKS, **fuzzy_options(method)
             )
 
             ranks[method] = (
@@ -717,7 +844,7 @@ elif page == "Comparison & Sensitivity":
             comparison,
             text_auto=True,
             aspect="auto",
-            color_continuous_scale=["#F3E8FF", "#D8B4FE", "#A855F7", "#7C3AED", "#4C1D95"]
+            color_continuous_scale="Tealgrn"
         )
 
         st.plotly_chart(fig, use_container_width=True)
@@ -747,11 +874,11 @@ elif page == "Comparison & Sensitivity":
         )
 
         original = ranking_table(
-            x, weights, selected_method, RISKS
+            x, weights, selected_method, RISKS, **fuzzy_options(selected_method)
         )
 
         modified = ranking_table(
-            x, adjusted, selected_method, RISKS
+            x, adjusted, selected_method, RISKS, **fuzzy_options(selected_method)
         )
 
         sensitivity = (
@@ -770,6 +897,13 @@ elif page == "Comparison & Sensitivity":
             hide_index=True,
             use_container_width=True
         )
+
+        rho = spearmanr(
+            sensitivity["Original rank"],
+            sensitivity["Adjusted rank"]
+        ).statistic
+
+        st.metric("Spearman correlation", f"{rho:.3f}" if np.isfinite(rho) else "Undefined (all ranks tied)")
 
         st.download_button(
             "Export comparison",
