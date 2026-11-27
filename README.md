@@ -31,28 +31,6 @@ These are single-expert versions, reusing the existing criterion weights.
 Changing saved numeric evaluations clears weights and fuzzy evaluations to avoid stale results.
 Changing fuzzy evaluations does not change numeric scores or criterion weights.
 
-## Optional AI assistant
-
-Visitors only select a risk, enter a description and click Propose scores with AI.
-They review explanations, edit the scores and validate before applying them.
-API credentials and the model are configured by the administrator, never requested from visitors.
-
-In Streamlit Community Cloud, open the app settings > Secrets and add:
-
-```toml
-OPENAI_API_KEY = "your-private-api-key"
-OPENAI_MODEL = "gpt-4o-mini"
-```
-
-Save the settings. The model line is optional. For local development, configure the same
-values as environment variables or in `.streamlit/secrets.toml` (excluded from Git).
-Do not send the key through chat or commit it to GitHub.
-Only an explicit click sends the description to OpenAI. No proposal is applied automatically.
-Without a configured key, the AI button is disabled and manual assessment remains available.
-A valid API account with model access and credits is needed for real AI requests.
-API reference: https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
-Streamlit Secrets: https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/secrets-management
-
 ## Checks
 
 Run `python -m unittest discover -s tests -v`.

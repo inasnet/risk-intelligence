@@ -1,7 +1,5 @@
 
 from pathlib import Path
-import os
-from ai_assistant import suggest_scores
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -208,60 +206,6 @@ def fuzzy_assessment():
                     st.error(str(error))
 
 
-def ai_setting(name, default=""):
-    """Read administrator configuration without exposing it in the form."""
-    value = os.getenv(name)
-    if value:
-        return value
-    try:
-        return st.secrets.get(name, default)
-    except FileNotFoundError:
-        return default
-
-
-def ai_assessment():
-    with st.expander("AI assistant | Propose assessment scores"):
-        st.caption("Describe one risk. The description is sent to OpenAI only when you click Propose. "
-                   "Review and correct the suggested scores before applying them.")
-        key = ai_setting("OPENAI_API_KEY")
-        model = ai_setting("OPENAI_MODEL", "gpt-4o-mini")
-        if not key:
-            st.info("AI assistance is not available yet. You can enter your scores manually below.")
-        risk = st.selectbox("Risk to assess", RISKS, key="ai_risk")
-        description = st.text_area("Risk description", key="ai_description")
-        if st.button("Propose scores with AI", disabled=not key or not description.strip()):
-            st.session_state.pop("ai_proposal", None)
-            try:
-                with st.spinner("Analyzing the description..."):
-                    proposal = suggest_scores(description, risk, CRITERIA,
-                                              key, model)
-                proposal.update(risk=risk, description=description)
-                st.session_state.ai_proposal = proposal
-                st.session_state.ai_version = st.session_state.get("ai_version", 0) + 1
-            except ValueError:
-                st.error("AI analysis is unavailable right now. Please try again later or enter scores manually.")
-        proposal = st.session_state.get("ai_proposal")
-        if proposal and proposal["risk"] == risk and proposal["description"] == description:
-            frame = pd.DataFrame({"Criterion": CRITERIA,
-                                  "Score": [proposal["scores"][c] for c in CRITERIA],
-                                  "Explanation": [proposal["explanations"][c] for c in CRITERIA]})
-            reviewed = st.data_editor(
-                frame, hide_index=True, disabled=["Criterion", "Explanation"],
-                key=f"ai_review_{st.session_state.ai_version}",
-                column_config={"Score": st.column_config.NumberColumn(
-                    "Score", min_value=1, max_value=9, step=1)}, use_container_width=True)
-            if st.button("Validate and apply these scores"):
-                values = reviewed["Score"].to_numpy(dtype=float)
-                if not np.isfinite(values).all() or (values < 1).any() or (values > 9).any():
-                    st.error("Use four scores between 1 and 9.")
-                else:
-                    frame = current_matrix().copy()
-                    frame.loc[risk] = values
-                    update_assessment(frame)
-                    st.session_state.pop("ai_proposal", None)
-                    st.rerun()
-
-
 def header(title, subtitle):
     st.markdown(
         '<div class="page-eyebrow">'
@@ -458,8 +402,6 @@ elif page == "Risk Assessment":
         "Enter a score from 1 to 9. "
         "A higher value indicates greater risk priority."
     )
-
-    ai_assessment()
 
     edited = st.data_editor(
         current_matrix(),

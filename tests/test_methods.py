@@ -1,10 +1,7 @@
-import json
 import unittest
-from unittest.mock import patch, MagicMock
 import numpy as np
 from mcdm_methods import (ranking, ranking_table, triangular_from_scores,
                           intuitionistic_from_scores, vikor_compromise)
-from ai_assistant import suggest_scores
 
 
 class RankingTests(unittest.TestCase):
@@ -82,35 +79,6 @@ class RankingTests(unittest.TestCase):
                 ranking(self.x, self.w, method, **options)
         with self.assertRaises(ValueError):
             ranking(self.x, [0, 0], "VIKOR")
-
-
-class AITests(unittest.TestCase):
-    def fake_response(self, content):
-        response = MagicMock()
-        response.read.return_value = json.dumps({"choices": [
-            {"message": {"content": json.dumps(content)}}]}).encode()
-        response.__enter__.return_value = response
-        return response
-
-    def test_valid_response_and_request(self):
-        data = {"scores": {"Probability": 7}, "explanations": {"Probability": "Estimation."}}
-        with patch("ai_assistant.urlopen", return_value=self.fake_response(data)) as call:
-            result = suggest_scores("Repeated incidents", "Cyber", ["Probability"], "test-key", "test-model")
-        self.assertEqual(result, data)
-        payload = json.loads(call.call_args.args[0].data)
-        self.assertEqual(payload["model"], "test-model")
-        self.assertFalse(payload["store"])
-
-    def test_invalid_response_and_missing_key(self):
-        for value in [10, True, "7", None]:
-            data = {"scores": {"P": value}, "explanations": {"P": "Reason"}}
-            with patch("ai_assistant.urlopen", return_value=self.fake_response(data)):
-                with self.assertRaises(ValueError):
-                    suggest_scores("Description", "Risk", ["P"], "test-key", "test-model")
-        with patch("ai_assistant.urlopen") as call:
-            with self.assertRaises(ValueError):
-                suggest_scores("Description", "Risk", ["P"], "", "test-model")
-            call.assert_not_called()
 
 
 if __name__ == "__main__":
