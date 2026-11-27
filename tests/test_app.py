@@ -45,17 +45,29 @@ class AppTests(unittest.TestCase):
             next(s for s in app.selectbox if s.label == "Method for sensitivity").select(method).run()
             self.assertEqual(len(app.exception), 0, method)
 
+    def test_ai_without_server_key_is_disabled(self):
+        app, _ = self.ready_app()
+        app.session_state["page"] = "Risk Assessment"
+        with patch.dict("os.environ", {"OPENAI_API_KEY": ""}):
+            app.run()
+        self.assertEqual(len(app.exception), 0)
+        self.assertTrue(self.button(app, "Propose scores with AI").disabled)
+        self.assertFalse(any(t.label in ["OpenAI API key", "AI model"] for t in app.text_input))
+
     def test_ai_proposal_is_reviewed_before_application(self):
         app, matrix = self.ready_app()
         app.session_state["page"] = "Risk Assessment"
         app.session_state["fuzzy_data"] = {"old": {"values": []}}
+        app.secrets["OPENAI_API_KEY"] = "fake-key"
+        app.secrets["OPENAI_MODEL"] = "test-model"
         app.run()
-        next(t for t in app.text_input if t.label == "OpenAI API key").set_value("fake-key")
+        self.assertFalse(any(t.label in ["OpenAI API key", "AI model"] for t in app.text_input))
         app.text_area[0].set_value("Repeated defaults with large losses")
         proposal = {"scores": {c: 8 for c in matrix.columns},
                     "explanations": {c: "Estimate for review" for c in matrix.columns}}
-        with patch("ai_assistant.suggest_scores", return_value=proposal):
+        with patch("ai_assistant.suggest_scores", return_value=proposal) as request:
             self.button(app, "Propose scores with AI").click().run()
+        self.assertEqual(request.call_args.args[-2:], ("fake-key", "test-model"))
         self.assertEqual(len(app.exception), 0)
         pd.testing.assert_frame_equal(app.session_state["matrix"], matrix)
         self.button(app, "Validate and apply these scores").click().run()
